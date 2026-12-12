@@ -10,11 +10,9 @@ on:
       target_version:
         required: true
         type: string
-        default: ""
       this_pack_manifest_version:
         required: true
         type: string
-        default: ""
       sign_fnnas:
         type: boolean
         default: false
@@ -42,27 +40,29 @@ jobs:
     steps:
       - name: Check out repository code
         uses: actions/checkout@v4
-      - name: List files in the repository
-        run: |
-          pwd
-          ls -l
-      - name: 缓存官方压缩文件
-        id: cache_loki
+      - name: Cache upstream archive
         uses: actions/cache@v4
         with:
           path: loki-linux-${{ env.target_pack_arch }}.zip
           key: ${{ runner.os }}-loki-v1-${{ env.target_version }}-${{ env.target_pack_arch }}
-      - name: 下载压缩文件
-        if: steps.cache_loki.outputs.cache-hit != 'true'
+      - name: Verify archive and extract executable
+        shell: bash
+        env:
+          ARCHIVE: loki-linux-${{ env.target_pack_arch }}.zip
         run: |
-          wget https://github.com/grafana/loki/releases/download/v${{ env.target_version }}/loki-linux-${{ env.target_pack_arch }}.zip
-      - name: 解压压缩文件
-        run: |
-          unzip loki-linux-${{ env.target_pack_arch }}.zip
-      - name: 移动可执行文件
-        run: |
-          mv loki-linux-${{ env.target_pack_arch }} ./app/loki-linux
-          chmod a+x ./app/loki-linux
+          base="https://github.com/grafana/loki/releases/download/v$target_version"
+          file=${ARCHIVE##*/}
+          mkdir -p "$(dirname "$ARCHIVE")"
+          digest=$(curl -fsSL --retry 3 "$base/SHA256SUMS" | awk -v file="$file" '$2 == file {print $1}')
+          [[ $digest =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Invalid checksum for $file" >&2; exit 1; }
+          verify() { printf '%s  %s\n' "$digest" "$1" | sha256sum --check --strict; }
+          if [[ ! -f "$ARCHIVE" ]] || ! verify "$ARCHIVE"; then
+            curl -fsSL --retry 3 "$base/$file" -o "$ARCHIVE.part"
+            verify "$ARCHIVE.part"
+            mv "$ARCHIVE.part" "$ARCHIVE"
+          fi
+          unzip -p "$ARCHIVE" "${file%.zip}" > app/loki-linux
+          chmod +x app/loki-linux
       - name: 替换架构及版本号信息
         run: |
           sed "s/target_version/${{ env.target_version }}/g" -i ./package/manifest
@@ -70,16 +70,18 @@ jobs:
           sed "s/this_pack_manifest_version/${{ env.this_pack_manifest_version }}/g" -i ./package/manifest
           sed "s/this_pack_manifest_arch/${{ env.this_pack_manifest_arch }}/g" -i ./package/manifest
           sed "s/this_pack_manifest_platform/${{ env.this_pack_manifest_arch }}/g" -i ./package/manifest
-      - name: 打包app.tgz
+      - name: Package application
+        shell: bash
         run: |
-          tar zcvf app.tgz app ui
-          mv app.tgz package/
-      - name: 打包package
-        run: |
-          tar zcvf appstore.grafana.loki.${{ env.this_pack_manifest_version }}.${{ env.target_pack_arch }}.tgz package
+          compressor=gzip
+          if command -v pigz >/dev/null; then compressor=pigz; fi
+          tar -I "$compressor" -cf package/app.tgz app ui
+          tar -I "$compressor -1" -cf "appstore.grafana.loki.${{ env.this_pack_manifest_version }}.${{ env.target_pack_arch }}.tgz" package
       - name: 上传应用包
-        uses: actions/upload-artifact@master
+        uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
+          if-no-files-found: error
           name: appstore.grafana.loki.${{ env.this_pack_manifest_version }}.${{ env.target_pack_arch }}.tgz
           path: appstore.grafana.loki.${{ env.this_pack_manifest_version }}.${{ env.target_pack_arch }}.tgz
       - name: Sign requested FPK variants
